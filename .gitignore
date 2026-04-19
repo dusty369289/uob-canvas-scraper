@@ -1,0 +1,28 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.token
+cookies.txt
+canvas_session.json
+
+# Downloaded course content (bulky, regenerable)
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.venv/
+
+# Node (if playwright fallback ever used)
+node_modules/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store
