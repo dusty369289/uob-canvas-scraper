@@ -183,60 +183,80 @@ def test_find_ffmpeg_none(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Slide extraction (ffmpeg + download mocked) — verifies status + temp cleanup
+# Slide segmentation + extraction (numpy/ffmpeg) — verifies video collapse + cleanup
 # --------------------------------------------------------------------------- #
 def _play_with_share():
     return PlayInfo(raw={}, share_mp4_url="https://ssrweb.zoom.us/x/share.mp4", share_window=None)
 
 
-def _noise_png(path, seed):
-    """Write a small distinct noise image so perceptual hashes differ per seed."""
+def _make_analysis(adir, n_a=8, n_b=16):
+    """Synthetic 1fps frames: slide A (static), then slide B with a PLAYING video
+    region (noise) bottom-right. _segment_slides should collapse to ~2 slides."""
+    import numpy as np
     from PIL import Image
-    import random
-    rnd = random.Random(seed)
-    im = Image.new("L", (64, 64))
-    im.putdata([rnd.randint(0, 255) for _ in range(64 * 64)])
-    im.save(path)
+    adir.mkdir(parents=True, exist_ok=True)
+    H, W = 140, 240
+    rng = np.random.default_rng(0)
+    idx = 1
+
+    def save(arr):
+        nonlocal idx
+        Image.fromarray(arr.astype("uint8"), "L").save(adir / f"a_{idx:05d}.png")
+        idx += 1
+
+    for _ in range(n_a):                       # slide A
+        f = np.full((H, W), 180, np.uint8)
+        f[0:30, :] = 210; f[60:90, 20:120] = 60
+        save(f)
+    for _ in range(n_b):                       # slide B + playing video
+        f = np.full((H, W), 180, np.uint8)
+        f[0:30, :] = 120; f[60:90, 20:120] = 160
+        f[90:140, 140:240] = rng.integers(0, 255, (50, 100))
+        save(f)
 
 
-def test_extract_slides_success_dedup_and_cleanup(tmp_path, monkeypatch):
+def test_segment_slides_collapses_embedded_video(tmp_path):
+    adir = tmp_path / "ana"
+    _make_analysis(adir)
+    reps = zoom._segment_slides(adir)
+    # 24 frames -> ~2 slides (A, B); the 16 video frames collapse into B.
+    assert 2 <= len(reps) <= 3, reps
+
+
+def test_segment_slides_skips_blank(tmp_path):
+    import numpy as np
+    from PIL import Image
+    adir = tmp_path / "ana"; adir.mkdir()
+    for i in range(1, 9):                       # all-black share track (talking head)
+        Image.fromarray(np.zeros((140, 240), np.uint8), "L").save(adir / f"a_{i:05d}.png")
+    assert zoom._segment_slides(adir) == []
+
+
+def test_extract_slides_orchestration_and_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(zoom, "find_ffmpeg", lambda: "ffmpeg")
     holder = {}
 
     def fake_download(self, url, cookies, dest):
-        Path(dest).write_bytes(b"fakemp4")
-        holder["mp4"] = Path(dest)
-        return True, "ok"
-
-    def fake_run(cmd, **kw):
-        # ffmpeg writes frame_%04d.png; emit 4 frames where #2 duplicates #1.
-        pat = Path(cmd[-1])
-        pat.parent.mkdir(parents=True, exist_ok=True)
-        _noise_png(pat.parent / "frame_0001.png", 1)
-        _noise_png(pat.parent / "frame_0002.png", 1)  # dup of frame 1
-        _noise_png(pat.parent / "frame_0003.png", 2)
-        _noise_png(pat.parent / "frame_0004.png", 3)
-        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        Path(dest).write_bytes(b"fakemp4"); holder["mp4"] = Path(dest); return True, "ok"
 
     monkeypatch.setattr(ZoomClient, "_download", fake_download)
+    monkeypatch.setattr(zoom, "_segment_slides", lambda adir: [0, 5, 9])
+
+    def fake_run(cmd, **kw):
+        out = Path(cmd[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if "%05d" in out.name:                  # analysis pass -> a dummy frame
+            (out.parent / "a_00001.png").write_bytes(b"x")
+        else:                                    # full-res rep extraction
+            out.write_bytes(b"\x89PNG")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
     monkeypatch.setattr(zoom.subprocess, "run", fake_run)
 
-    c = ZoomClient()
-    path, status = c.extract_slides(_play_with_share(), [], tmp_path / "slides", "week-1")
-    assert status == "extracted (3 slides)"          # 4 frames -> 3 after dedup
-    assert path == tmp_path / "slides" / "week-1"
+    path, status = ZoomClient().extract_slides(_play_with_share(), [], tmp_path / "slides", "week-1")
+    assert status == "extracted (3 slides)"      # 3 reps -> 3 full-res slides
     assert sorted(p.name for p in path.glob("*.png")) == ["slide_001.png", "slide_002.png", "slide_003.png"]
-    assert not list(path.glob("frame_*.png"))        # raw frames cleaned up
-    assert not holder["mp4"].exists()                # temp mp4 cleaned up
-
-
-def test_dedupe_slides_collapses_near_duplicates(tmp_path):
-    _noise_png(tmp_path / "frame_0001.png", 7)
-    _noise_png(tmp_path / "frame_0002.png", 7)   # dup
-    _noise_png(tmp_path / "frame_0003.png", 8)
-    n = zoom._dedupe_slides(tmp_path)
-    assert n == 2
-    assert sorted(p.name for p in tmp_path.glob("*.png")) == ["slide_001.png", "slide_002.png"]
+    assert not holder["mp4"].exists()            # temp mp4 cleaned up
 
 
 def test_extract_slides_ffmpeg_error_still_cleans_up(tmp_path, monkeypatch):
@@ -244,18 +264,15 @@ def test_extract_slides_ffmpeg_error_still_cleans_up(tmp_path, monkeypatch):
     holder = {}
 
     def fake_download(self, url, cookies, dest):
-        Path(dest).write_bytes(b"fakemp4")
-        holder["mp4"] = Path(dest)
-        return True, "ok"
+        Path(dest).write_bytes(b"fakemp4"); holder["mp4"] = Path(dest); return True, "ok"
 
     monkeypatch.setattr(ZoomClient, "_download", fake_download)
     monkeypatch.setattr(zoom.subprocess, "run",
                         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, b"", b"boom"))
 
-    c = ZoomClient()
-    path, status = c.extract_slides(_play_with_share(), [], tmp_path / "slides", "week-1")
+    path, status = ZoomClient().extract_slides(_play_with_share(), [], tmp_path / "slides", "week-1")
     assert path is None and status.startswith("ffmpeg-error")
-    assert not holder["mp4"].exists()  # cleaned up even on failure
+    assert not holder["mp4"].exists()
 
 
 def test_extract_slides_no_share_video(tmp_path):
@@ -264,8 +281,7 @@ def test_extract_slides_no_share_video(tmp_path):
 
 
 def test_extract_slides_idempotent_cache(tmp_path):
-    out = tmp_path / "week-1"
-    out.mkdir()
+    out = tmp_path / "week-1"; out.mkdir()
     (out / "slide_001.png").write_bytes(b"\x89PNG")
     path, status = ZoomClient().extract_slides(_play_with_share(), [], tmp_path, "week-1")
     assert status == "cached" and path == out

@@ -58,56 +58,63 @@ ZOOM_UA = (
 # Tunable — retune once a real Canvas page is available.
 PASSCODE_WINDOW = 300
 
-# Slides are extracted in two stages so we never lose a real slide:
-#  1. ffmpeg SLIDE_FILTER over the WHOLE share track:
-#     - mpdecimate drops consecutive duplicate frames (a static slide -> ~1 frame,
-#       every slide change kept). Unlike scene-detection this CANNOT miss a slide that
-#       is shown statically or changes only slightly.
-#     - blank-frame gate: YAVG is average luma 0-255 (TV-range black ≈16); >24 keeps
-#       real content only, so a talking-head recording (black share track) yields none.
-#     NB: no -ss/-to window — Zoom's vttRanges.share only marks the FIRST share segment,
-#     which silently clipped multi-segment lectures to a few seconds.
-#  2. perceptual-hash dedup of the kept frames: collapses near-duplicates that mpdecimate
-#     leaves (compression noise on static slides, embedded-video frames) while keeping
-#     every visually-distinct slide. Higher threshold = fewer (risk merging distinct
-#     slides); 8 verified lossless against the full mpdecimate set on real lectures.
-SLIDE_MIN_YAVG = 24
-SLIDE_PHASH_THRESHOLD = 8
-SLIDE_FILTER = (
-    "mpdecimate=hi=64*48:lo=64*24:frac=0.33,"
-    "signalstats,"
-    f"metadata=mode=select:key=lavfi.signalstats.YAVG:value={SLIDE_MIN_YAVG}:function=greater,"
-    "setpts=N/FRAME_RATE/TB"
-)
+# Slide extraction: sample the share track at 1 fps (low-res analysis frames), then
+# segment into slides. The hard part is embedded videos: a video inside a slide is a
+# region that keeps changing (across its shot-cuts) while the slide's title/background
+# stay put. We detect "video cells" — cells active in >= SLIDE_VFRAC of a wide
+# (+/- SLIDE_VWIN sec) window — and MASK them, then start a new slide only when enough
+# of the STATIC (non-video) cells differ from the current slide. A real slide's content
+# changes once (low windowed activity, so it is NOT masked and IS counted); a playing
+# video changes repeatedly (masked) so its frames collapse to one slide. Near-black
+# frames (talking-head, no screen share) are skipped, yielding zero slides.
+SLIDE_FPS = 1            # analysis sampling rate (frames/sec)
+SLIDE_ANALYSIS_W = 320   # analysis frame width (px); downsized further to the grid
+SLIDE_GRID = (24, 14)    # (cols, rows) analysis grid
+SLIDE_PIX_T = 24         # per-cell luma-change threshold (0-255)
+SLIDE_VWIN = 20          # video-detection half-window (seconds)
+SLIDE_VFRAC = 0.06       # cell counts as "video" if active in >= this frac of the window
+SLIDE_MIN_CELLS = 10     # static-area cells that must differ to start a new slide
+SLIDE_MIN_DUR = 4        # min seconds between kept slides (drops transient frames)
+SLIDE_DARK = 22          # mean-luma below this = blank/black frame, skip
 
 
-def _dedupe_slides(out_dir: Path, threshold: int = SLIDE_PHASH_THRESHOLD) -> int:
-    """Rename de-duplicated frame_*.png -> slide_NNN.png, dropping near-duplicates by
-    perceptual hash (keeps every visually-distinct slide). Returns kept count. If
-    Pillow/imagehash is unavailable, keeps all frames (lossless, just noisier)."""
-    frames = sorted(out_dir.glob("frame_*.png"))
+def _segment_slides(analysis_dir: Path) -> list[int]:
+    """Given 1 fps analysis frames (a_*.png), return the second-indices to keep as
+    slides, collapsing embedded-video intervals. Needs numpy+Pillow; without them,
+    falls back to keeping every frame (no dedup)."""
+    frames = sorted(Path(analysis_dir).glob("a_*.png"))
+    if not frames:
+        return []
     try:
-        import imagehash
+        import numpy as np
         from PIL import Image
     except ImportError:
-        for kept, p in enumerate(frames, 1):
-            p.rename(out_dir / f"slide_{kept:03d}.png")
-        return len(frames)
-    kept_hashes: list = []
-    kept = 0
-    for p in frames:
-        try:
-            h = imagehash.phash(Image.open(p))
-        except Exception:
-            p.unlink()
+        return list(range(len(frames)))
+    cols, rows = SLIDE_GRID
+    C = np.stack([np.asarray(Image.open(p).convert("L").resize((cols, rows)), dtype=np.int16)
+                  for p in frames])
+    n = C.shape[0]
+    active = np.zeros((n, rows, cols), bool)
+    active[1:] = np.abs(C[1:] - C[:-1]) > SLIDE_PIX_T
+    vid = np.zeros((n, rows, cols), bool)
+    for i in range(n):
+        lo, hi = max(0, i - SLIDE_VWIN), min(n, i + SLIDE_VWIN + 1)
+        vid[i] = active[lo:hi].mean(0) >= SLIDE_VFRAC
+    reps: list[int] = []
+    ref = None
+    for i in range(n):
+        if C[i].mean() <= SLIDE_DARK:           # blank / black frame
             continue
-        if all((h - k) > threshold for k in kept_hashes):
-            kept_hashes.append(h)
-            kept += 1
-            p.rename(out_dir / f"slide_{kept:03d}.png")
-        else:
-            p.unlink()
-    return kept
+        if ref is None:
+            reps.append(i); ref = i; continue
+        mask = ~(vid[i] | vid[ref])             # ignore video cells in both frames
+        if (((np.abs(C[i] - C[ref]) > SLIDE_PIX_T) & mask).sum()) >= SLIDE_MIN_CELLS:
+            reps.append(i); ref = i
+    out = [reps[0]] if reps else []
+    for r in reps[1:]:
+        if r - out[-1] >= SLIDE_MIN_DUR:        # drop transient/transition frames
+            out.append(r)
+    return out
 
 _ZOOM_SHARE_RE = re.compile(
     r"https?://[\w.-]*zoom\.us/rec/(?:share|play)/[A-Za-z0-9._\-]+",
@@ -493,22 +500,37 @@ class ZoomClient:
         tmp = tempfile.NamedTemporaryFile(prefix="zoomslides_", suffix=".mp4", delete=False)
         tmp_path = Path(tmp.name)
         tmp.close()
+        analysis = Path(tempfile.mkdtemp(prefix="zoomana_"))
         try:
             ok, status = self._download(play.share_mp4_url, cookies, tmp_path)
             if not ok:
                 return None, status
-            out.mkdir(parents=True, exist_ok=True)
-            cmd = [ffmpeg, "-nostdin", "-y", "-i", str(tmp_path),
-                   "-vf", SLIDE_FILTER, "-vsync", "vfr", str(out / "frame_%04d.png")]
+            # Pass 1: low-res 1 fps analysis frames for segmentation.
             try:
-                proc = subprocess.run(cmd, capture_output=True, timeout=1800)
+                a = subprocess.run(
+                    [ffmpeg, "-nostdin", "-y", "-i", str(tmp_path),
+                     "-vf", f"fps={SLIDE_FPS},scale={SLIDE_ANALYSIS_W}:-1",
+                     str(analysis / "a_%05d.png")],
+                    capture_output=True, timeout=1800)
             except subprocess.TimeoutExpired:
                 return None, "ffmpeg-timeout"
-            if proc.returncode != 0:
-                return None, f"ffmpeg-error: rc={proc.returncode}"
-            n = _dedupe_slides(out)
+            if a.returncode != 0:
+                return None, f"ffmpeg-error: rc={a.returncode}"
+            reps = _segment_slides(analysis)
+            if not reps:
+                return None, "no-slides (no screen content)"
+            # Pass 2: extract one full-resolution frame per kept slide (at its second).
+            out.mkdir(parents=True, exist_ok=True)
+            for idx, sec in enumerate(reps, 1):
+                try:
+                    subprocess.run(
+                        [ffmpeg, "-nostdin", "-y", "-ss", str(sec), "-i", str(tmp_path),
+                         "-frames:v", "1", "-q:v", "2", str(out / f"slide_{idx:03d}.png")],
+                        capture_output=True, timeout=120)
+                except subprocess.TimeoutExpired:
+                    continue
+            n = len(list(out.glob("slide_*.png")))
             if n == 0:
-                # No non-blank frames: a talking-head recording with no screen share.
                 try:
                     out.rmdir()
                 except OSError:
@@ -520,6 +542,7 @@ class ZoomClient:
                 tmp_path.unlink()
             except OSError:
                 pass
+            shutil.rmtree(analysis, ignore_errors=True)
 
     # --- orchestration -------------------------------------------------------
     def _unique_slug(self, base: str) -> str:
