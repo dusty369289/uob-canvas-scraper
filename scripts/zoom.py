@@ -58,23 +58,56 @@ ZOOM_UA = (
 # Tunable — retune once a real Canvas page is available.
 PASSCODE_WINDOW = 300
 
-# ffmpeg slide filter, two gates:
-#  1. scene-change selection — keep a frame only on a substantial whole-frame change
-#     (a new slide). This ignores small localised changes like a video embedded in a
-#     slide, which otherwise inflate the count massively. Threshold tuned on a real
-#     lecture (0.08 ≈ true slide count; lower = more frames incl. video, higher = risks
-#     merging animated slide-builds).
-#  2. blank-frame drop — a talking-head recording with no screen share is all-black;
-#     YAVG is average luma 0-255 (TV-range black ≈16), so >24 keeps real content only.
-#     A recording with no real slides correctly yields zero PNGs.
-SLIDE_SCENE_THRESHOLD = 0.08
+# Slides are extracted in two stages so we never lose a real slide:
+#  1. ffmpeg SLIDE_FILTER over the WHOLE share track:
+#     - mpdecimate drops consecutive duplicate frames (a static slide -> ~1 frame,
+#       every slide change kept). Unlike scene-detection this CANNOT miss a slide that
+#       is shown statically or changes only slightly.
+#     - blank-frame gate: YAVG is average luma 0-255 (TV-range black ≈16); >24 keeps
+#       real content only, so a talking-head recording (black share track) yields none.
+#     NB: no -ss/-to window — Zoom's vttRanges.share only marks the FIRST share segment,
+#     which silently clipped multi-segment lectures to a few seconds.
+#  2. perceptual-hash dedup of the kept frames: collapses near-duplicates that mpdecimate
+#     leaves (compression noise on static slides, embedded-video frames) while keeping
+#     every visually-distinct slide. Higher threshold = fewer (risk merging distinct
+#     slides); 8 verified lossless against the full mpdecimate set on real lectures.
 SLIDE_MIN_YAVG = 24
+SLIDE_PHASH_THRESHOLD = 8
 SLIDE_FILTER = (
-    f"select=gt(scene\\,{SLIDE_SCENE_THRESHOLD}),"
+    "mpdecimate=hi=64*48:lo=64*24:frac=0.33,"
     "signalstats,"
     f"metadata=mode=select:key=lavfi.signalstats.YAVG:value={SLIDE_MIN_YAVG}:function=greater,"
     "setpts=N/FRAME_RATE/TB"
 )
+
+
+def _dedupe_slides(out_dir: Path, threshold: int = SLIDE_PHASH_THRESHOLD) -> int:
+    """Rename de-duplicated frame_*.png -> slide_NNN.png, dropping near-duplicates by
+    perceptual hash (keeps every visually-distinct slide). Returns kept count. If
+    Pillow/imagehash is unavailable, keeps all frames (lossless, just noisier)."""
+    frames = sorted(out_dir.glob("frame_*.png"))
+    try:
+        import imagehash
+        from PIL import Image
+    except ImportError:
+        for kept, p in enumerate(frames, 1):
+            p.rename(out_dir / f"slide_{kept:03d}.png")
+        return len(frames)
+    kept_hashes: list = []
+    kept = 0
+    for p in frames:
+        try:
+            h = imagehash.phash(Image.open(p))
+        except Exception:
+            p.unlink()
+            continue
+        if all((h - k) > threshold for k in kept_hashes):
+            kept_hashes.append(h)
+            kept += 1
+            p.rename(out_dir / f"slide_{kept:03d}.png")
+        else:
+            p.unlink()
+    return kept
 
 _ZOOM_SHARE_RE = re.compile(
     r"https?://[\w.-]*zoom\.us/rec/(?:share|play)/[A-Za-z0-9._\-]+",
@@ -465,18 +498,15 @@ class ZoomClient:
             if not ok:
                 return None, status
             out.mkdir(parents=True, exist_ok=True)
-            cmd = [ffmpeg, "-nostdin", "-y"]
-            if play.share_window:
-                cmd += ["-ss", play.share_window[0], "-to", play.share_window[1]]
-            cmd += ["-i", str(tmp_path), "-vf", SLIDE_FILTER, "-vsync", "vfr",
-                    str(out / "slide_%03d.png")]
+            cmd = [ffmpeg, "-nostdin", "-y", "-i", str(tmp_path),
+                   "-vf", SLIDE_FILTER, "-vsync", "vfr", str(out / "frame_%04d.png")]
             try:
                 proc = subprocess.run(cmd, capture_output=True, timeout=1800)
             except subprocess.TimeoutExpired:
                 return None, "ffmpeg-timeout"
             if proc.returncode != 0:
                 return None, f"ffmpeg-error: rc={proc.returncode}"
-            n = len(list(out.glob("slide_*.png")))
+            n = _dedupe_slides(out)
             if n == 0:
                 # No non-blank frames: a talking-head recording with no screen share.
                 try:

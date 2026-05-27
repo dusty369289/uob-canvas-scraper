@@ -189,7 +189,17 @@ def _play_with_share():
     return PlayInfo(raw={}, share_mp4_url="https://ssrweb.zoom.us/x/share.mp4", share_window=None)
 
 
-def test_extract_slides_success_and_cleanup(tmp_path, monkeypatch):
+def _noise_png(path, seed):
+    """Write a small distinct noise image so perceptual hashes differ per seed."""
+    from PIL import Image
+    import random
+    rnd = random.Random(seed)
+    im = Image.new("L", (64, 64))
+    im.putdata([rnd.randint(0, 255) for _ in range(64 * 64)])
+    im.save(path)
+
+
+def test_extract_slides_success_dedup_and_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(zoom, "find_ffmpeg", lambda: "ffmpeg")
     holder = {}
 
@@ -199,10 +209,13 @@ def test_extract_slides_success_and_cleanup(tmp_path, monkeypatch):
         return True, "ok"
 
     def fake_run(cmd, **kw):
-        out_pattern = Path(cmd[-1])          # .../slide_%03d.png
-        out_pattern.parent.mkdir(parents=True, exist_ok=True)
-        for i in (1, 2, 3):
-            (out_pattern.parent / f"slide_{i:03d}.png").write_bytes(b"\x89PNG")
+        # ffmpeg writes frame_%04d.png; emit 4 frames where #2 duplicates #1.
+        pat = Path(cmd[-1])
+        pat.parent.mkdir(parents=True, exist_ok=True)
+        _noise_png(pat.parent / "frame_0001.png", 1)
+        _noise_png(pat.parent / "frame_0002.png", 1)  # dup of frame 1
+        _noise_png(pat.parent / "frame_0003.png", 2)
+        _noise_png(pat.parent / "frame_0004.png", 3)
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     monkeypatch.setattr(ZoomClient, "_download", fake_download)
@@ -210,10 +223,20 @@ def test_extract_slides_success_and_cleanup(tmp_path, monkeypatch):
 
     c = ZoomClient()
     path, status = c.extract_slides(_play_with_share(), [], tmp_path / "slides", "week-1")
-    assert status == "extracted (3 slides)"
+    assert status == "extracted (3 slides)"          # 4 frames -> 3 after dedup
     assert path == tmp_path / "slides" / "week-1"
-    assert len(list(path.glob("slide_*.png"))) == 3
-    assert not holder["mp4"].exists()  # temp mp4 cleaned up
+    assert sorted(p.name for p in path.glob("*.png")) == ["slide_001.png", "slide_002.png", "slide_003.png"]
+    assert not list(path.glob("frame_*.png"))        # raw frames cleaned up
+    assert not holder["mp4"].exists()                # temp mp4 cleaned up
+
+
+def test_dedupe_slides_collapses_near_duplicates(tmp_path):
+    _noise_png(tmp_path / "frame_0001.png", 7)
+    _noise_png(tmp_path / "frame_0002.png", 7)   # dup
+    _noise_png(tmp_path / "frame_0003.png", 8)
+    n = zoom._dedupe_slides(tmp_path)
+    assert n == 2
+    assert sorted(p.name for p in tmp_path.glob("*.png")) == ["slide_001.png", "slide_002.png"]
 
 
 def test_extract_slides_ffmpeg_error_still_cleans_up(tmp_path, monkeypatch):
