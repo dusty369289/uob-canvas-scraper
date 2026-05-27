@@ -58,8 +58,17 @@ ZOOM_UA = (
 # Tunable — retune once a real Canvas page is available.
 PASSCODE_WINDOW = 300
 
-# ffmpeg slide-dedup filter: drop near-duplicate frames, keep one PNG per change.
-SLIDE_FILTER = "mpdecimate=hi=64*48:lo=64*24:frac=0.33,setpts=N/FRAME_RATE/TB"
+# ffmpeg slide filter: drop near-duplicate frames (mpdecimate), then drop near-black
+# / blank frames (a talking-head recording with no screen share is all-black — those
+# aren't slides). YAVG is average luma 0-255; TV-range black is ~16, so >24 keeps real
+# content only. A recording with no real slides correctly yields zero PNGs.
+SLIDE_MIN_YAVG = 24
+SLIDE_FILTER = (
+    "mpdecimate=hi=64*48:lo=64*24:frac=0.33,"
+    "signalstats,"
+    f"metadata=mode=select:key=lavfi.signalstats.YAVG:value={SLIDE_MIN_YAVG}:function=greater,"
+    "setpts=N/FRAME_RATE/TB"
+)
 
 _ZOOM_SHARE_RE = re.compile(
     r"https?://[\w.-]*zoom\.us/rec/(?:share|play)/[A-Za-z0-9._\-]+",
@@ -108,7 +117,11 @@ def find_zoom_links(html: str) -> list[ZoomLink]:
         m = _ZOOM_SHARE_RE.search(a["href"])
         if m:
             url = m.group(0)
-            hints.setdefault(url, a.get_text(" ", strip=True) or _nearest_heading(a))
+            txt = a.get_text(" ", strip=True)
+            # Bare-URL anchors (text == the link) make a useless title; prefer a heading.
+            if not txt or _ZOOM_SHARE_RE.search(txt):
+                txt = _nearest_heading(a)
+            hints.setdefault(url, txt)
 
     # Unescape so HTML entities in the passcode (e.g. & -> &amp;) match.
     unescaped = _html.unescape(html)
@@ -459,7 +472,12 @@ class ZoomClient:
                 return None, f"ffmpeg-error: rc={proc.returncode}"
             n = len(list(out.glob("slide_*.png")))
             if n == 0:
-                return None, "no-slides-extracted"
+                # No non-blank frames: a talking-head recording with no screen share.
+                try:
+                    out.rmdir()
+                except OSError:
+                    pass
+                return None, "no-slides (no screen content)"
             return out, f"extracted ({n} slides)"
         finally:
             try:
