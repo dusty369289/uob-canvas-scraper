@@ -84,6 +84,11 @@ def load_lectures(course: Path) -> list[dict]:
     if sfile.exists():
         summaries = json.loads(sfile.read_text(encoding="utf-8"))
 
+    revision = {}
+    rfile = course / "revision.json"
+    if rfile.exists():
+        revision = json.loads(rfile.read_text(encoding="utf-8"))
+
     lectures = []
     for z in index.get("zoom", []):
         slug = z.get("slug") or ""
@@ -106,6 +111,7 @@ def load_lectures(course: Path) -> list[dict]:
             "n_cues": len(cues),
             "pdfs": [p.name for p in pdf_for_week(wk)],
             "summary": summaries.get(slug, ""),
+            "revision": revision.get(slug, {}),
         })
     lectures.sort(key=lambda l: (l["week"], l["topic"].lower()))
     return lectures, index
@@ -149,6 +155,8 @@ def render_index(course_title: str, lectures: list[dict], counts: dict) -> str:
             chips.append('<span class="chip">📝 transcript</span>')
         if l["pdfs"]:
             chips.append('<span class="chip">📄 PDF</span>')
+        if l.get("revision"):
+            chips.append('<span class="chip">📚 revision</span>')
         if l["duration"]:
             chips.append(f'<span class="chip">⏱ {fmt_duration(l["duration"])}</span>')
         snippet = l["summary"][:150] + ("…" if len(l["summary"]) > 150 else "") if l["summary"] else ""
@@ -240,6 +248,34 @@ def render_lecture(l: dict, course_title: str) -> str:
     summary_html = (f'<section class="panel summary"><h2>Summary</h2><p>{esc(l["summary"])}</p></section>'
                     if l["summary"] else "")
 
+    # revision section (topics, key terms, questions, quick facts)
+    rev = l.get("revision") or {}
+    if rev:
+        def _ul(items):
+            return "<ul>" + "".join(f"<li>{esc(x)}</li>" for x in items) + "</ul>"
+        topics = f'<h3>Key topics</h3>{_ul(rev.get("topics", []))}' if rev.get("topics") else ""
+        facts = f'<h3>Quick facts</h3>{_ul(rev.get("quick_facts", []))}' if rev.get("quick_facts") else ""
+        terms = ""
+        if rev.get("terms"):
+            dts = "".join(f"<dt>{esc(t.get('term'))}</dt><dd>{esc(t.get('definition'))}</dd>"
+                          for t in rev["terms"])
+            terms = f"<h3>Key terms</h3><dl class='terms'>{dts}</dl>"
+        questions = ""
+        if rev.get("questions"):
+            qs = "".join(f"<li>{esc(q)}</li>" for q in rev["questions"])
+            questions = f'<h3>Revision questions</h3><ol class="rev-q">{qs}</ol>'
+        revision_html = f"""
+  <section id="revision" class="panel revision-box">
+    <h2>📚 Revision</h2>
+    <div class="rev-grid">
+      <div class="rev-col">{topics}{facts}</div>
+      <div class="rev-col">{terms}</div>
+    </div>
+    {questions}
+  </section>"""
+    else:
+        revision_html = ""
+
     meta = []
     if l["week_label"]:
         meta.append(f'<span class="wk-badge dark">{esc(l["week_label"])}</span>')
@@ -255,6 +291,7 @@ def render_lecture(l: dict, course_title: str) -> str:
     <h1>{esc(l['topic'])}</h1>
     <div class="meta">{' · '.join(meta)}</div>
     <nav class="anchors">
+      {'<a href="#revision">Revision</a>' if revision_html else ''}
       {'<a href="#slides">Slides</a>' if l['slides'] else ''}
       <a href="#transcript">Transcript</a>
     </nav>
@@ -262,6 +299,7 @@ def render_lecture(l: dict, course_title: str) -> str:
 </header>
 <main class="wrap lecture">
   {summary_html}
+  {revision_html}
   {slides_section}
   {transcript_section}
   {resources_section}
@@ -359,6 +397,19 @@ a{color:inherit;text-decoration:none}
 .cue.hide{display:none}
 mark{background:#fde68a;border-radius:3px}
 
+/* revision */
+.revision-box{border-left:4px solid var(--accent);background:linear-gradient(180deg,#f7faff,#fff)}
+.rev-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 32px}
+@media(max-width:720px){.rev-grid{grid-template-columns:1fr}}
+.revision-box h3{font-size:14px;text-transform:uppercase;letter-spacing:.05em;color:var(--navy);
+  margin:18px 0 8px}
+.rev-col ul{margin:0;padding-left:20px}
+.rev-col li{margin:4px 0}
+dl.terms{margin:0}
+dl.terms dt{font-weight:700;color:var(--navy);margin-top:10px}
+dl.terms dd{margin:2px 0 0;color:#33414f;font-size:15px}
+.rev-q{margin:6px 0 0;padding-left:22px}
+.rev-q li{margin:0 0 10px;font-weight:500}
 /* resources */
 .res-list{display:flex;flex-wrap:wrap;gap:10px}
 .res{background:#eef2f8;border:1px solid var(--line);padding:9px 14px;border-radius:10px;font-size:14px;font-weight:600}
@@ -424,6 +475,23 @@ JS = r"""
 """
 
 
+def revision_markdown(l: dict) -> str:
+    """Plain-text/markdown revision sheet stored alongside each lecture."""
+    rev = l.get("revision") or {}
+    out = [f"# {l['topic']} — Revision\n"]
+    if l.get("summary"):
+        out.append(l["summary"] + "\n")
+    if rev.get("topics"):
+        out.append("## Key topics\n" + "\n".join(f"- {t}" for t in rev["topics"]) + "\n")
+    if rev.get("terms"):
+        out.append("## Key terms\n" + "\n".join(f"- **{t['term']}** — {t['definition']}" for t in rev["terms"]) + "\n")
+    if rev.get("quick_facts"):
+        out.append("## Quick facts\n" + "\n".join(f"- {f}" for f in rev["quick_facts"]) + "\n")
+    if rev.get("questions"):
+        out.append("## Revision questions\n" + "\n".join(f"{i}. {q}" for i, q in enumerate(rev["questions"], 1)) + "\n")
+    return "\n".join(out)
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: build_site.py <course-dir>")
@@ -449,10 +517,20 @@ def main() -> int:
         (course / "lectures" / f"{l['slug']}.html").write_text(
             render_lecture(l, course_title), encoding="utf-8")
 
+    # revision sheets stored alongside each lecture (portable markdown)
+    rev_dir = course / "revision"
+    rev_dir.mkdir(exist_ok=True)
+    n_rev = 0
+    for l in lectures:
+        if l.get("revision"):
+            (rev_dir / f"{l['slug']}.md").write_text(revision_markdown(l), encoding="utf-8")
+            n_rev += 1
+
     print(f"built site: {course/'index.html'}")
     print(f"  {len(lectures)} lectures, "
           f"{sum(l['n_slides'] for l in lectures)} slides, "
-          f"{sum(1 for l in lectures if l['summary'])} summaries")
+          f"{sum(1 for l in lectures if l['summary'])} summaries, "
+          f"{n_rev} revision sheets")
     return 0
 
 
