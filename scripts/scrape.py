@@ -24,6 +24,7 @@ _PAGE_SLUG_RE = re.compile(r"/courses/\d+/pages/([\w%\-./]+)")
 
 from canvas import CanvasClient, clean_course_name, course_slug, slugify
 from panopto import PanoptoClient, find_session_ids
+from zoom import ZoomLink, find_zoom_links, process_zoom_links
 
 DATA_ROOT = Path(__file__).resolve().parent.parent / "data"
 
@@ -392,13 +393,17 @@ def scrape_course(course_id: int, slug: str | None = None) -> dict:
         pages_panopto |= more_panopto
         print(f"    embedded pages added: {len(more_pages)}")
 
-    # Re-scan after potentially adding more HTML
+    # Re-scan after potentially adding more HTML (Panopto session ids + Zoom links)
     panopto_ids = fp_panopto | pages_panopto
+    zoom_links_by_url: dict[str, ZoomLink] = {}
     for hp in out_dir.glob("**/*.html"):
         try:
-            panopto_ids.update(find_session_ids(hp.read_text(encoding="utf-8")))
+            html_text = hp.read_text(encoding="utf-8")
         except OSError:
-            pass
+            continue
+        panopto_ids.update(find_session_ids(html_text))
+        for zl in find_zoom_links(html_text):
+            zoom_links_by_url.setdefault(zl.share_url, zl)
 
     print(f"  Panopto sessions in Canvas HTML: {len(panopto_ids)}")
     panopto = PanoptoClient()
@@ -446,6 +451,20 @@ def scrape_course(course_id: int, slug: str | None = None) -> dict:
     if status_counts:
         print(f"    panopto status tally: {status_counts}")
 
+    # Zoom recordings linked from Canvas HTML: transcript + slides (video discarded).
+    zoom_links = list(zoom_links_by_url.values())
+    print(f"  Zoom recordings in Canvas HTML: {len(zoom_links)}")
+    zoom_records: list[dict] = []
+    if zoom_links:
+        try:
+            zoom_records = process_zoom_links(zoom_links, out_dir, DATA_ROOT)
+        except Exception as e:  # a Zoom failure must never abort the course scrape
+            print(f"  ! zoom phase failed: {e!r}")
+        for z in zoom_records:
+            marker = "OK " if (z.get("transcript_path") or z.get("slide_count")) else "-- "
+            print(f"      {marker}{(z.get('topic') or z['share_url'])[:50]:50s}"
+                  f" - t:{z.get('transcript_status')} s:{z.get('slides_status')}")
+
     index = {
         "course": {
             "id": course["id"],
@@ -466,6 +485,9 @@ def scrape_course(course_id: int, slug: str | None = None) -> dict:
             "panopto_sessions": len(panopto_ids),
             "panopto_folder_sessions": len(folder_sessions),
             "transcripts_fetched": sum(1 for t in transcripts if t["transcript_path"]),
+            "zoom_recordings": len(zoom_links),
+            "zoom_transcripts": sum(1 for z in zoom_records if z.get("transcript_path")),
+            "zoom_slide_sets": sum(1 for z in zoom_records if z.get("slide_count")),
         },
         "front_page": front_page,
         "syllabus": syllabus,
@@ -477,6 +499,7 @@ def scrape_course(course_id: int, slug: str | None = None) -> dict:
         "quizzes": quizzes,
         "discussions": discussions,
         "transcripts": transcripts,
+        "zoom": zoom_records,
     }
     save_json(out_dir / "index.json", index)
     print(f"  done. {index['counts']}")

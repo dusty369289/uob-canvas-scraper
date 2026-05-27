@@ -1,3 +1,7 @@
 requests>=2.31.0
 python-dotenv>=1.0.0
 beautifulsoup4>=4.12.0
+# Zoom recordings only: drives a headless browser over CDP to unlock passcode-
+# protected share links. The browser itself runs in an EXTERNAL container
+# (e.g. dgtlmoon/sockpuppetbrowser) — connect_over_cdp needs no `playwright install`.
+playwright>=1.40.0

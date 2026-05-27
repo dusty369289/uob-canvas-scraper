@@ -35,6 +35,9 @@ Copy `.env.example` → `.env` if it doesn't exist. The relevant keys are:
 | `CANVAS_API_TOKEN` | **yes** | Personal access token. Lets the scraper hit the Canvas REST API. |
 | `PANOPTO_BASE_URL` | yes | e.g. `https://bham.cloud.panopto.eu` |
 | `PANOPTO_ASPXAUTH` | optional | `.ASPXAUTH` cookie from Panopto. Without it, transcripts for non-public sessions can't be fetched. |
+| `ZOOM_CDP_WS` | optional | CDP websocket of an external headless-browser container (default `ws://127.0.0.1:9933`). Only used when a page links a Zoom recording. |
+| `ZOOM_HOST` | optional | Zoom tenant host for the share links (default `https://bham-ac-uk.zoom.us`). |
+| `ZOOM_FFMPEG` | optional | Path to ffmpeg for slide extraction. Blank = auto-discover (PATH, then bundled static). |
 | `CANVAS_SESSION_COOKIE` | unused | Reserved for a future cookie-auth fallback; ignore for now. |
 
 If `CANVAS_API_TOKEN` is missing or blank, **stop and tell the user how to get one**:
@@ -140,8 +143,30 @@ assignments/             # one html + txt per assignment description
 announcements/
 discussions/
 quizzes/
-transcripts/             # SRT per Panopto session, named <session-uuid>.srt
+transcripts/             # SRT per Panopto session (<session-uuid>.srt) AND per
+                         #   Zoom recording (<topic-slug>.srt)
+slides/                  # Zoom only: deduped slide frames per recording
+  <topic-slug>/slide_001.png ...
 ```
+
+### Zoom recordings
+
+Some Canvas pages embed a **Zoom share link with a `Passcode:`** below it. The scraper
+detects these (`scripts/zoom.py`), unlocks each with a headless browser, and saves the
+**transcript** (`transcripts/<topic-slug>.srt`) plus **deduped slide frames**
+(`slides/<topic-slug>/`). The video itself is **discarded** (still reachable via the link).
+Recorded in `index.json` under a `"zoom"` array.
+
+Requires an **external** headless-browser container (one-off, not pip-installed) and ffmpeg:
+
+```bash
+docker run -d -p127.0.0.1:9933:3000 dgtlmoon/sockpuppetbrowser   # CDP at ZOOM_CDP_WS
+```
+
+`ZOOM_CDP_WS` / `ZOOM_HOST` / `ZOOM_FFMPEG` (all optional, see `.env.example`) tune it.
+Idempotent like the rest; if no Zoom links are found, nothing here runs (playwright is
+imported lazily, so the scraper works without it). Personal-use / UoB-ToS rules apply as
+for Panopto.
 
 `index.json` is the canonical entry point. Every record contains:
 `local_path` (relative to `data/`), original `name`, Canvas `id`, `updated_at`,
