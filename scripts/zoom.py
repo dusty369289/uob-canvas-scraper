@@ -58,13 +58,19 @@ ZOOM_UA = (
 # Tunable — retune once a real Canvas page is available.
 PASSCODE_WINDOW = 300
 
-# ffmpeg slide filter: drop near-duplicate frames (mpdecimate), then drop near-black
-# / blank frames (a talking-head recording with no screen share is all-black — those
-# aren't slides). YAVG is average luma 0-255; TV-range black is ~16, so >24 keeps real
-# content only. A recording with no real slides correctly yields zero PNGs.
+# ffmpeg slide filter, two gates:
+#  1. scene-change selection — keep a frame only on a substantial whole-frame change
+#     (a new slide). This ignores small localised changes like a video embedded in a
+#     slide, which otherwise inflate the count massively. Threshold tuned on a real
+#     lecture (0.08 ≈ true slide count; lower = more frames incl. video, higher = risks
+#     merging animated slide-builds).
+#  2. blank-frame drop — a talking-head recording with no screen share is all-black;
+#     YAVG is average luma 0-255 (TV-range black ≈16), so >24 keeps real content only.
+#     A recording with no real slides correctly yields zero PNGs.
+SLIDE_SCENE_THRESHOLD = 0.08
 SLIDE_MIN_YAVG = 24
 SLIDE_FILTER = (
-    "mpdecimate=hi=64*48:lo=64*24:frac=0.33,"
+    f"select=gt(scene\\,{SLIDE_SCENE_THRESHOLD}),"
     "signalstats,"
     f"metadata=mode=select:key=lavfi.signalstats.YAVG:value={SLIDE_MIN_YAVG}:function=greater,"
     "setpts=N/FRAME_RATE/TB"
