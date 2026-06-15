@@ -5,7 +5,7 @@
 *.token
 cookies.txt
 canvas_session.json
-
+scrape.log
 # Downloaded course content (bulky, regenerable)
 data/
 
